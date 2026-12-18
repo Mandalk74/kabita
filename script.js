@@ -4,6 +4,7 @@
   const STORAGE_KEYS = {
     VIDEOS: "kabita_cinema_videos_v1",
     CATEGORIES: "kabita_cinema_categories_v1",
+    DISMISSED_MANUAL: "kabita_cinema_dismissed_manual_v1",
   };
 
   const DEFAULT_CATEGORIES = [
@@ -20,6 +21,7 @@
   const state = {
     videos: [],
     categories: [...DEFAULT_CATEGORIES],
+    dismissedManualUrls: [],
     searchQuery: "",
     activeCategory: "All",
     activeSource: "all",
@@ -247,20 +249,82 @@
 
   // ---------- Storage ----------
 
+  function loadManualVideosFromHtml(dismissedSet, existingEmbedSet) {
+    const rawList = Array.isArray(window.MANUAL_VIDEOS) ? window.MANUAL_VIDEOS : [];
+    const manualVideos = [];
+
+    rawList.forEach((item, index) => {
+      if (!item || typeof item !== "object") return;
+      const title = String(item.title || "").trim();
+      const rawLink = String(item.link || "").trim();
+      if (!title || !rawLink) return;
+
+      const parsedLink = parseVideoLink(rawLink);
+      if (!parsedLink.valid) {
+        console.warn(`Skipped invalid manual video #${index + 1} ("${title}"): ${parsedLink.error}`);
+        return;
+      }
+
+      if (dismissedSet.has(parsedLink.embedUrl) || existingEmbedSet.has(parsedLink.embedUrl)) {
+        return;
+      }
+
+      const parsedThumb = parseThumbnailUrl(item.thumbnail || "");
+      const category = String(item.category || "Uncategorized").trim() || "Uncategorized";
+      const notes = String(item.notes || "").trim().slice(0, 400);
+
+      manualVideos.push({
+        id: `manual_${index}_${parsedLink.source.toLowerCase()}`,
+        title: title.slice(0, 140),
+        source: parsedLink.source,
+        originalUrl: parsedLink.normalizedUrl,
+        embedUrl: parsedLink.embedUrl,
+        category,
+        thumbnailUrl: parsedThumb.valid ? parsedThumb.url : "",
+        notes,
+        isManual: true,
+        manualKey: parsedLink.embedUrl,
+      });
+
+      existingEmbedSet.add(parsedLink.embedUrl);
+    });
+
+    return manualVideos;
+  }
+
   function loadState() {
+    let userVideos = [];
     try {
       const rawVideos = localStorage.getItem(STORAGE_KEYS.VIDEOS);
       if (rawVideos) {
         const parsed = JSON.parse(rawVideos);
         if (Array.isArray(parsed)) {
-          state.videos = parsed.filter(
+          userVideos = parsed.filter(
             (v) => v && typeof v.id === "string" && typeof v.title === "string" && typeof v.embedUrl === "string"
           );
         }
       }
     } catch {
-      state.videos = [];
+      userVideos = [];
     }
+
+    try {
+      const rawDismissed = localStorage.getItem(STORAGE_KEYS.DISMISSED_MANUAL);
+      if (rawDismissed) {
+        const parsedDismissed = JSON.parse(rawDismissed);
+        if (Array.isArray(parsedDismissed)) {
+          state.dismissedManualUrls = parsedDismissed.filter((u) => typeof u === "string");
+        }
+      }
+    } catch {
+      state.dismissedManualUrls = [];
+    }
+
+    const dismissedSet = new Set(state.dismissedManualUrls);
+    const existingEmbedSet = new Set(userVideos.map((v) => v.embedUrl));
+    const manualVideos = loadManualVideosFromHtml(dismissedSet, existingEmbedSet);
+
+    state.videos = [...userVideos, ...manualVideos];
 
     try {
       const rawCats = localStorage.getItem(STORAGE_KEYS.CATEGORIES);
@@ -280,8 +344,10 @@
   }
 
   function saveState() {
-    localStorage.setItem(STORAGE_KEYS.VIDEOS, JSON.stringify(state.videos));
+    const userVideos = state.videos.filter((v) => !v.isManual);
+    localStorage.setItem(STORAGE_KEYS.VIDEOS, JSON.stringify(userVideos));
     localStorage.setItem(STORAGE_KEYS.CATEGORIES, JSON.stringify(state.categories));
+    localStorage.setItem(STORAGE_KEYS.DISMISSED_MANUAL, JSON.stringify(state.dismissedManualUrls));
   }
 
   function dedupeCategories(list) {
@@ -674,8 +740,14 @@
     if (editingId) {
       const index = state.videos.findIndex((v) => v.id === editingId);
       if (index !== -1) {
+        const prev = state.videos[index];
+        if (prev.isManual && prev.manualKey && !state.dismissedManualUrls.includes(prev.manualKey)) {
+          state.dismissedManualUrls.push(prev.manualKey);
+        }
         state.videos[index] = {
-          ...state.videos[index],
+          ...prev,
+          id: prev.isManual ? generateId() : prev.id,
+          isManual: false,
           title,
           source: linkResult.source,
           originalUrl: linkResult.normalizedUrl,
@@ -771,6 +843,11 @@
   function confirmDelete() {
     if (!state.pendingDeleteId) return;
     const deletedId = state.pendingDeleteId;
+    const target = state.videos.find((v) => v.id === deletedId);
+
+    if (target && target.isManual && target.manualKey && !state.dismissedManualUrls.includes(target.manualKey)) {
+      state.dismissedManualUrls.push(target.manualKey);
+    }
 
     state.videos = state.videos.filter((v) => v.id !== deletedId);
     state.pendingDeleteId = null;
