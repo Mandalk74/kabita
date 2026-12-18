@@ -1,69 +1,36 @@
 (() => {
   "use strict";
 
-  const STORAGE_KEYS = {
-    VIDEOS: "kabita_cinema_videos_v1",
-    CATEGORIES: "kabita_cinema_categories_v1",
-    DISMISSED_MANUAL: "kabita_cinema_dismissed_manual_v1",
+  const SHEET_COLUMN_ALIASES = {
+    title: ["title", "name", "video title", "movie"],
+    link: ["link", "url", "video link", "video url", "drive link", "mega link"],
+    category: ["category", "genre", "type", "folder"],
+    thumbnail: ["thumbnail", "thumbnail url", "thumb", "poster", "image"],
+    notes: ["notes", "note", "description", "desc", "details"],
   };
-
-  const DEFAULT_CATEGORIES = [
-    "Movies",
-    "Drama",
-    "Music",
-    "Documentaries",
-    "Favorites",
-    "Uncategorized",
-  ];
-
-  const CUSTOM_CATEGORY_VALUE = "__custom__";
 
   const state = {
     videos: [],
-    categories: [...DEFAULT_CATEGORIES],
-    dismissedManualUrls: [],
+    categories: [],
     searchQuery: "",
     activeCategory: "All",
     activeSource: "all",
-    pendingDeleteId: null,
-    activePlayerId: null,
+    isLoading: false,
+    loadError: "",
   };
 
-  // DOM Elements
   const dom = {
     videoGrid: document.getElementById("videoGrid"),
     categoryBar: document.getElementById("categoryBar"),
     emptyState: document.getElementById("emptyState"),
     emptyTitle: document.getElementById("emptyTitle"),
     emptyMessage: document.getElementById("emptyMessage"),
-    emptyAddBtn: document.getElementById("emptyAddBtn"),
+    retryBtn: document.getElementById("retryBtn"),
     videoCount: document.getElementById("videoCount"),
     searchInput: document.getElementById("searchInput"),
     sourceFilterBtns: document.querySelectorAll(".filter-chip[data-source]"),
-    addVideoBtn: document.getElementById("addVideoBtn"),
-    exportBtn: document.getElementById("exportBtn"),
-    importInput: document.getElementById("importInput"),
+    refreshBtn: document.getElementById("refreshBtn"),
 
-    // Form Modal
-    formModal: document.getElementById("formModal"),
-    formModalTitle: document.getElementById("formModalTitle"),
-    videoForm: document.getElementById("videoForm"),
-    videoId: document.getElementById("videoId"),
-    videoTitle: document.getElementById("videoTitle"),
-    videoLink: document.getElementById("videoLink"),
-    videoCategory: document.getElementById("videoCategory"),
-    customCategoryGroup: document.getElementById("customCategoryGroup"),
-    customCategoryInput: document.getElementById("customCategoryInput"),
-    videoThumbnail: document.getElementById("videoThumbnail"),
-    videoNotes: document.getElementById("videoNotes"),
-    detectedSourceBadge: document.getElementById("detectedSourceBadge"),
-    titleError: document.getElementById("titleError"),
-    linkError: document.getElementById("linkError"),
-    categoryError: document.getElementById("categoryError"),
-    thumbnailError: document.getElementById("thumbnailError"),
-    saveVideoBtn: document.getElementById("saveVideoBtn"),
-
-    // Player Modal
     playerModal: document.getElementById("playerModal"),
     playerTitle: document.getElementById("playerTitle"),
     playerSourceBadge: document.getElementById("playerSourceBadge"),
@@ -71,13 +38,6 @@
     playerStage: document.getElementById("playerStage"),
     playerNotes: document.getElementById("playerNotes"),
     playerExternalLink: document.getElementById("playerExternalLink"),
-    playerEditBtn: document.getElementById("playerEditBtn"),
-    playerDeleteBtn: document.getElementById("playerDeleteBtn"),
-
-    // Delete Modal
-    deleteModal: document.getElementById("deleteModal"),
-    deleteVideoTitle: document.getElementById("deleteVideoTitle"),
-    confirmDeleteBtn: document.getElementById("confirmDeleteBtn"),
 
     toast: document.getElementById("toast"),
   };
@@ -90,19 +50,16 @@
     const trimmed = String(raw || "").trim();
     if (!trimmed) return "";
     if (/^https?:\/\//i.test(trimmed)) return trimmed;
-    if (/^(drive\.google\.com|mega\.nz)\b/i.test(trimmed)) {
+    if (/^(drive\.google\.com|mega\.nz|docs\.google\.com|script\.google\.com)\b/i.test(trimmed)) {
       return `https://${trimmed}`;
     }
     return trimmed;
   }
 
   function extractGoogleDriveId(urlObj) {
-    const path = urlObj.pathname;
-    // Matches /file/d/<ID>/view, /file/d/<ID>/preview, /file/d/<ID>
-    const fileMatch = path.match(/\/file\/d\/([a-zA-Z0-9_-]{4,})/);
+    const fileMatch = urlObj.pathname.match(/\/file\/d\/([a-zA-Z0-9_-]{4,})/);
     if (fileMatch) return fileMatch[1];
 
-    // Matches /open?id=<ID>, /uc?id=<ID>, /thumbnail?id=<ID>
     const idParam = urlObj.searchParams.get("id");
     if (idParam && /^[a-zA-Z0-9_-]{4,}$/.test(idParam)) {
       return idParam;
@@ -113,40 +70,30 @@
 
   /**
    * Parses a Google Drive or MEGA share link into a playable embed definition.
-   * Returns { valid: true, source: "Drive" | "MEGA", embedUrl, normalizedUrl }
-   * or { valid: false, error: string }.
    */
   function parseVideoLink(rawInput) {
     const normalized = normalizeUrlInput(rawInput);
     if (!normalized) {
-      return { valid: false, error: "Please enter a Google Drive or MEGA video link." };
+      return { valid: false, error: "Empty video link." };
     }
 
     let urlObj;
     try {
       urlObj = new URL(normalized);
     } catch {
-      return {
-        valid: false,
-        error: "That does not look like a valid URL. Include https:// and a full share link.",
-      };
+      return { valid: false, error: "Invalid URL." };
     }
 
     if (urlObj.protocol !== "http:" && urlObj.protocol !== "https:") {
-      return { valid: false, error: "Only http:// and https:// links are supported." };
+      return { valid: false, error: "Unsupported URL protocol." };
     }
 
     const host = urlObj.hostname.toLowerCase();
 
-    // Google Drive
     if (host === "drive.google.com") {
       const fileId = extractGoogleDriveId(urlObj);
       if (!fileId) {
-        return {
-          valid: false,
-          error:
-            "Could not extract a Google Drive file ID. Use a link like https://drive.google.com/file/d/<ID>/view or https://drive.google.com/open?id=<ID>.",
-        };
+        return { valid: false, error: "Missing Google Drive file ID." };
       }
       return {
         valid: true,
@@ -156,21 +103,15 @@
       };
     }
 
-    // MEGA
     if (host === "mega.nz" || host === "www.mega.nz") {
       const hash = urlObj.hash || "";
 
-      // Modern format: /file/<ID>#<KEY> or /embed/<ID>#<KEY>
       const pathMatch = urlObj.pathname.match(/^\/(?:file|embed)\/([a-zA-Z0-9_-]+)\/?$/);
       if (pathMatch) {
         const id = pathMatch[1];
         const key = hash.startsWith("#") ? hash.slice(1).trim() : "";
         if (!key || !/^[a-zA-Z0-9_-]+$/.test(key)) {
-          return {
-            valid: false,
-            error:
-              "MEGA link is missing its decryption key (#KEY). Use https://mega.nz/file/<ID>#<KEY> or https://mega.nz/embed/<ID>#<KEY>.",
-          };
+          return { valid: false, error: "Missing MEGA decryption key (#KEY)." };
         }
         return {
           valid: true,
@@ -180,7 +121,6 @@
         };
       }
 
-      // Legacy format support: /#!<ID>!<KEY>
       const legacyMatch = hash.match(/^#!([a-zA-Z0-9_-]+)!([a-zA-Z0-9_-]+)$/);
       if (legacyMatch) {
         const [, id, key] = legacyMatch;
@@ -192,17 +132,10 @@
         };
       }
 
-      return {
-        valid: false,
-        error:
-          "Could not parse MEGA link. Expected https://mega.nz/file/<ID>#<KEY> or https://mega.nz/embed/<ID>#<KEY>.",
-      };
+      return { valid: false, error: "Invalid MEGA link format." };
     }
 
-    return {
-      valid: false,
-      error: "Unsupported host. Please paste a Google Drive (drive.google.com) or MEGA (mega.nz) link.",
-    };
+    return { valid: false, error: "Unsupported video host." };
   }
 
   /**
@@ -211,8 +144,10 @@
    */
   function parseThumbnailUrl(rawInput) {
     const trimmed = String(rawInput || "").trim();
-    if (!trimmed) {
-      return { valid: true, url: "" };
+    if (!trimmed) return "";
+
+    if (/^[a-zA-Z0-9_./-]+\.(png|jpe?g|webp|gif|avif|svg)(\?.*)?$/i.test(trimmed)) {
+      return trimmed;
     }
 
     const normalized = normalizeUrlInput(trimmed);
@@ -220,135 +155,252 @@
     try {
       urlObj = new URL(normalized);
     } catch {
-      return {
-        valid: false,
-        error: "Thumbnail URL is invalid. Leave it blank or enter a valid image link.",
-      };
+      return "";
     }
 
     if (urlObj.protocol !== "http:" && urlObj.protocol !== "https:") {
-      return { valid: false, error: "Thumbnail URL must start with http:// or https://." };
+      return "";
     }
 
     if (urlObj.hostname.toLowerCase() === "drive.google.com") {
       const id = extractGoogleDriveId(urlObj);
-      if (!id) {
-        return {
-          valid: false,
-          error: "Could not read Google Drive image ID from the thumbnail link.",
-        };
+      return id ? `https://drive.google.com/thumbnail?id=${encodeURIComponent(id)}&sz=w600` : "";
+    }
+
+    return urlObj.href;
+  }
+
+  // ---------- Google Sheet URL & Parsing ----------
+
+  function resolveSheetFetchTarget(rawInput) {
+    const normalized = normalizeUrlInput(rawInput);
+    if (!normalized) {
+      return { valid: false, error: "Google Sheet URL is not configured." };
+    }
+
+    let urlObj;
+    try {
+      urlObj = new URL(normalized);
+    } catch {
+      return { valid: false, error: "Configured Google Sheet URL is invalid." };
+    }
+
+    const host = urlObj.hostname.toLowerCase();
+    const path = urlObj.pathname;
+
+    if (host === "script.google.com" && /\/macros\/s\/[a-zA-Z0-9_-]+\/(exec|dev)\b/.test(path)) {
+      return { valid: true, fetchUrl: urlObj.href, mode: "json" };
+    }
+
+    if (host === "docs.google.com" && path.includes("/spreadsheets/")) {
+      if (path.includes("/spreadsheets/d/e/")) {
+        const pubUrl = new URL(urlObj.href);
+        pubUrl.pathname = pubUrl.pathname.replace(/\/pubhtml\/?$/i, "/pub");
+        pubUrl.searchParams.set("output", "csv");
+        pubUrl.hash = "";
+        return { valid: true, fetchUrl: pubUrl.href, mode: "csv" };
       }
+
+      const idMatch = path.match(/\/spreadsheets\/d\/([a-zA-Z0-9_-]+)/);
+      if (!idMatch) {
+        return { valid: false, error: "Could not find a Google Sheet ID in the URL." };
+      }
+
+      let gid = urlObj.searchParams.get("gid") || "";
+      if (!gid && urlObj.hash) {
+        const gidMatch = urlObj.hash.match(/gid=(\d+)/);
+        if (gidMatch) gid = gidMatch[1];
+      }
+
+      const csvUrl = `https://docs.google.com/spreadsheets/d/${encodeURIComponent(
+        idMatch[1]
+      )}/gviz/tq?tqx=out:csv${gid ? `&gid=${encodeURIComponent(gid)}` : ""}`;
+      return { valid: true, fetchUrl: csvUrl, mode: "csv" };
+    }
+
+    if (path.toLowerCase().endsWith(".json")) {
+      return { valid: true, fetchUrl: urlObj.href, mode: "json" };
+    }
+
+    return { valid: true, fetchUrl: urlObj.href, mode: "csv" };
+  }
+
+  function parseCsv(text) {
+    const rows = [];
+    let currentRow = [];
+    let currentField = "";
+    let inQuotes = false;
+    const clean = String(text || "").replace(/^\uFEFF/, "");
+
+    for (let i = 0; i < clean.length; i += 1) {
+      const ch = clean[i];
+      const next = clean[i + 1];
+
+      if (inQuotes) {
+        if (ch === '"' && next === '"') {
+          currentField += '"';
+          i += 1;
+        } else if (ch === '"') {
+          inQuotes = false;
+        } else {
+          currentField += ch;
+        }
+      } else if (ch === '"') {
+        inQuotes = true;
+      } else if (ch === ",") {
+        currentRow.push(currentField);
+        currentField = "";
+      } else if (ch === "\r" && next === "\n") {
+        currentRow.push(currentField);
+        rows.push(currentRow);
+        currentRow = [];
+        currentField = "";
+        i += 1;
+      } else if (ch === "\n" || ch === "\r") {
+        currentRow.push(currentField);
+        rows.push(currentRow);
+        currentRow = [];
+        currentField = "";
+      } else {
+        currentField += ch;
+      }
+    }
+
+    if (currentField.length > 0 || currentRow.length > 0) {
+      currentRow.push(currentField);
+      rows.push(currentRow);
+    }
+
+    return rows.filter((r) => r.some((cell) => cell.trim() !== ""));
+  }
+
+  function detectSheetColumnMap(headerRow) {
+    const map = { title: -1, link: -1, category: -1, thumbnail: -1, notes: -1 };
+    const normalized = headerRow.map((h) => h.trim().toLowerCase());
+
+    normalized.forEach((col, idx) => {
+      for (const field of Object.keys(SHEET_COLUMN_ALIASES)) {
+        if (map[field] === -1 && SHEET_COLUMN_ALIASES[field].includes(col)) {
+          map[field] = idx;
+          break;
+        }
+      }
+    });
+
+    const hasHeader = map.link !== -1 || map.title !== -1;
+    if (!hasHeader) {
       return {
-        valid: true,
-        url: `https://drive.google.com/thumbnail?id=${encodeURIComponent(id)}&sz=w600`,
+        hasHeader: false,
+        map: { title: 0, link: 1, category: 2, thumbnail: 3, notes: 4 },
       };
     }
 
-    return { valid: true, url: urlObj.href };
+    if (map.title === -1) map.title = 0;
+    if (map.link === -1) map.link = 1;
+    return { hasHeader: true, map };
   }
 
-  // ---------- Storage ----------
+  function normalizeSheetVideoItem({ rawTitle, rawLink, rawCategory, rawThumb, rawNotes }, idx, rowLabel) {
+    const title = String(rawTitle || "").trim();
+    const link = String(rawLink || "").trim();
+    if (!title && !link) return null;
 
-  function loadManualVideosFromHtml(dismissedSet, existingEmbedSet) {
-    const rawList = Array.isArray(window.MANUAL_VIDEOS) ? window.MANUAL_VIDEOS : [];
-    const manualVideos = [];
+    const parsedLink = parseVideoLink(link);
+    if (!parsedLink.valid) {
+      console.warn(`Skipped Sheet row ${rowLabel}: ${parsedLink.error}`);
+      return null;
+    }
 
-    rawList.forEach((item, index) => {
-      if (!item || typeof item !== "object") return;
-      const title = String(item.title || "").trim();
-      const rawLink = String(item.link || "").trim();
-      if (!title || !rawLink) return;
+    const category = String(rawCategory || "").trim() || "Uncategorized";
+    const notes = String(rawNotes || "").trim().slice(0, 400);
 
-      const parsedLink = parseVideoLink(rawLink);
-      if (!parsedLink.valid) {
-        console.warn(`Skipped invalid manual video #${index + 1} ("${title}"): ${parsedLink.error}`);
-        return;
+    return {
+      id: `sheet_${idx}_${parsedLink.source.toLowerCase()}`,
+      title: (title || `Untitled ${parsedLink.source} Video`).slice(0, 140),
+      source: parsedLink.source,
+      originalUrl: parsedLink.normalizedUrl,
+      embedUrl: parsedLink.embedUrl,
+      category,
+      thumbnailUrl: parseThumbnailUrl(rawThumb),
+      notes,
+    };
+  }
+
+  function parseSheetCsv(csvText) {
+    const rows = parseCsv(csvText);
+    if (rows.length === 0) return [];
+
+    const { hasHeader, map } = detectSheetColumnMap(rows[0]);
+    const dataRows = hasHeader ? rows.slice(1) : rows;
+    const videos = [];
+
+    dataRows.forEach((row, idx) => {
+      const video = normalizeSheetVideoItem(
+        {
+          rawTitle: row[map.title],
+          rawLink: row[map.link],
+          rawCategory: map.category !== -1 ? row[map.category] : "",
+          rawThumb: map.thumbnail !== -1 ? row[map.thumbnail] : "",
+          rawNotes: map.notes !== -1 ? row[map.notes] : "",
+        },
+        idx,
+        idx + (hasHeader ? 2 : 1)
+      );
+      if (video) {
+        videos.push(video);
       }
-
-      if (dismissedSet.has(parsedLink.embedUrl) || existingEmbedSet.has(parsedLink.embedUrl)) {
-        return;
-      }
-
-      const parsedThumb = parseThumbnailUrl(item.thumbnail || "");
-      const category = String(item.category || "Uncategorized").trim() || "Uncategorized";
-      const notes = String(item.notes || "").trim().slice(0, 400);
-
-      manualVideos.push({
-        id: `manual_${index}_${parsedLink.source.toLowerCase()}`,
-        title: title.slice(0, 140),
-        source: parsedLink.source,
-        originalUrl: parsedLink.normalizedUrl,
-        embedUrl: parsedLink.embedUrl,
-        category,
-        thumbnailUrl: parsedThumb.valid ? parsedThumb.url : "",
-        notes,
-        isManual: true,
-        manualKey: parsedLink.embedUrl,
-      });
-
-      existingEmbedSet.add(parsedLink.embedUrl);
     });
 
-    return manualVideos;
+    return videos;
   }
 
-  function loadState() {
-    let userVideos = [];
-    try {
-      const rawVideos = localStorage.getItem(STORAGE_KEYS.VIDEOS);
-      if (rawVideos) {
-        const parsed = JSON.parse(rawVideos);
-        if (Array.isArray(parsed)) {
-          userVideos = parsed.filter(
-            (v) => v && typeof v.id === "string" && typeof v.title === "string" && typeof v.embedUrl === "string"
-          );
-        }
+  function pickFieldValue(obj, aliases) {
+    for (const [key, val] of Object.entries(obj)) {
+      if (aliases.includes(String(key).trim().toLowerCase())) {
+        return val;
       }
-    } catch {
-      userVideos = [];
     }
-
-    try {
-      const rawDismissed = localStorage.getItem(STORAGE_KEYS.DISMISSED_MANUAL);
-      if (rawDismissed) {
-        const parsedDismissed = JSON.parse(rawDismissed);
-        if (Array.isArray(parsedDismissed)) {
-          state.dismissedManualUrls = parsedDismissed.filter((u) => typeof u === "string");
-        }
-      }
-    } catch {
-      state.dismissedManualUrls = [];
-    }
-
-    const dismissedSet = new Set(state.dismissedManualUrls);
-    const existingEmbedSet = new Set(userVideos.map((v) => v.embedUrl));
-    const manualVideos = loadManualVideosFromHtml(dismissedSet, existingEmbedSet);
-
-    state.videos = [...userVideos, ...manualVideos];
-
-    try {
-      const rawCats = localStorage.getItem(STORAGE_KEYS.CATEGORIES);
-      if (rawCats) {
-        const parsedCats = JSON.parse(rawCats);
-        if (Array.isArray(parsedCats) && parsedCats.length > 0) {
-          state.categories = dedupeCategories([...DEFAULT_CATEGORIES, ...parsedCats]);
-        }
-      }
-    } catch {
-      state.categories = [...DEFAULT_CATEGORIES];
-    }
-
-    // Ensure any categories referenced by videos exist in category list
-    const videoCats = state.videos.map((v) => v.category).filter(Boolean);
-    state.categories = dedupeCategories([...state.categories, ...videoCats]);
+    return "";
   }
 
-  function saveState() {
-    const userVideos = state.videos.filter((v) => !v.isManual);
-    localStorage.setItem(STORAGE_KEYS.VIDEOS, JSON.stringify(userVideos));
-    localStorage.setItem(STORAGE_KEYS.CATEGORIES, JSON.stringify(state.categories));
-    localStorage.setItem(STORAGE_KEYS.DISMISSED_MANUAL, JSON.stringify(state.dismissedManualUrls));
+  function parseSheetJson(jsonText) {
+    const parsed = JSON.parse(jsonText);
+    const list = Array.isArray(parsed)
+      ? parsed
+      : Array.isArray(parsed?.videos)
+      ? parsed.videos
+      : Array.isArray(parsed?.data)
+      ? parsed.data
+      : null;
+
+    if (!list) {
+      throw new Error("INVALID_JSON_SHAPE");
+    }
+
+    const videos = [];
+
+    list.forEach((item, idx) => {
+      if (!item || typeof item !== "object") return;
+      const video = normalizeSheetVideoItem(
+        {
+          rawTitle: pickFieldValue(item, SHEET_COLUMN_ALIASES.title),
+          rawLink: pickFieldValue(item, SHEET_COLUMN_ALIASES.link),
+          rawCategory: pickFieldValue(item, SHEET_COLUMN_ALIASES.category),
+          rawThumb: pickFieldValue(item, SHEET_COLUMN_ALIASES.thumbnail),
+          rawNotes: pickFieldValue(item, SHEET_COLUMN_ALIASES.notes),
+        },
+        idx,
+        idx + 2
+      );
+      if (video) {
+        videos.push(video);
+      }
+    });
+
+    return videos;
   }
+
+  // ---------- Fetching ----------
 
   function dedupeCategories(list) {
     const seen = new Set();
@@ -365,11 +417,64 @@
     return out;
   }
 
-  function generateId() {
-    if (window.crypto && typeof window.crypto.randomUUID === "function") {
-      return window.crypto.randomUUID();
+  async function fetchSheetLibrary({ showUpdatedToast = false } = {}) {
+    const target = resolveSheetFetchTarget(window.GOOGLE_SHEET_URL);
+    if (!target.valid) {
+      state.loadError = target.error;
+      renderAll();
+      return;
     }
-    return `vid_${Date.now()}_${Math.random().toString(36).slice(2, 9)}`;
+
+    state.isLoading = true;
+    state.loadError = "";
+    dom.refreshBtn.disabled = true;
+    dom.refreshBtn.classList.add("is-spinning");
+    renderAll();
+
+    try {
+      const response = await fetch(target.fetchUrl);
+      if (!response.ok) {
+        throw new Error(`HTTP ${response.status}`);
+      }
+
+      const text = await response.text();
+      if (/Script function not found:\s*doGet/i.test(text)) {
+        throw new Error("MISSING_DO_GET");
+      }
+      if (/^\s*<!doctype html|^\s*<html/i.test(text)) {
+        throw new Error("PRIVATE_OR_HTML");
+      }
+
+      const trimmed = text.trim();
+      const isJson = target.mode === "json" || trimmed.startsWith("[") || trimmed.startsWith("{");
+      const videos = isJson ? parseSheetJson(trimmed) : parseSheetCsv(text);
+
+      state.videos = videos;
+      state.categories = dedupeCategories(videos.map((v) => v.category));
+      if (state.activeCategory !== "All" && !state.categories.includes(state.activeCategory)) {
+        state.activeCategory = "All";
+      }
+
+      if (showUpdatedToast) {
+        showToast(`Synced ${videos.length} ${videos.length === 1 ? "video" : "videos"}`);
+      }
+    } catch (err) {
+      state.loadError =
+        err && err.message === "MISSING_DO_GET"
+          ? "Apps Script error: 'Script function not found: doGet'."
+          : err && err.message === "PRIVATE_OR_HTML"
+          ? "Google returned an HTML page instead of data. Ensure your Apps Script deployment access is set to 'Anyone'."
+          : "Could not load videos from Google Sheet. Check your connection and try again.";
+
+      if (showUpdatedToast) {
+        showToast(state.loadError);
+      }
+    } finally {
+      state.isLoading = false;
+      dom.refreshBtn.disabled = false;
+      dom.refreshBtn.classList.remove("is-spinning");
+      renderAll();
+    }
   }
 
   // ---------- Rendering ----------
@@ -392,10 +497,9 @@
   }
 
   function renderCategoryBar() {
-    const usedCategories = new Set(state.videos.map((v) => v.category).filter(Boolean));
-    const chips = ["All", ...state.categories.filter((c) => usedCategories.has(c) || c === state.activeCategory)];
-
+    const chips = ["All", ...state.categories];
     dom.categoryBar.innerHTML = "";
+
     for (const cat of chips) {
       const btn = document.createElement("button");
       btn.type = "button";
@@ -456,15 +560,13 @@
     const card = document.createElement("article");
     card.className = "video-card";
 
-    // Thumbnail area
     const thumbBtn = document.createElement("button");
     thumbBtn.type = "button";
     thumbBtn.className = "card-thumb-btn";
     thumbBtn.setAttribute("aria-label", `Play ${video.title}`);
     thumbBtn.addEventListener("click", () => openPlayerModal(video.id));
 
-    const badge = createSourceBadge(video.source, "card-source-badge");
-    thumbBtn.appendChild(badge);
+    thumbBtn.appendChild(createSourceBadge(video.source, "card-source-badge"));
 
     if (video.thumbnailUrl) {
       const img = document.createElement("img");
@@ -482,7 +584,6 @@
 
     thumbBtn.appendChild(createPlayOverlay());
 
-    // Body
     const body = document.createElement("div");
     body.className = "card-body";
 
@@ -521,23 +622,7 @@
     watchBtn.textContent = "Watch";
     watchBtn.addEventListener("click", () => openPlayerModal(video.id));
 
-    const actions = document.createElement("div");
-    actions.className = "card-actions";
-
-    const editBtn = document.createElement("button");
-    editBtn.type = "button";
-    editBtn.className = "card-action-btn";
-    editBtn.textContent = "Edit";
-    editBtn.addEventListener("click", () => openEditModal(video.id));
-
-    const delBtn = document.createElement("button");
-    delBtn.type = "button";
-    delBtn.className = "card-action-btn delete";
-    delBtn.textContent = "Delete";
-    delBtn.addEventListener("click", () => openDeleteModal(video.id));
-
-    actions.append(editBtn, delBtn);
-    footer.append(watchBtn, actions);
+    footer.appendChild(watchBtn);
     body.appendChild(footer);
 
     card.append(thumbBtn, body);
@@ -548,24 +633,36 @@
     const filtered = getFilteredVideos();
     const total = state.videos.length;
 
-    dom.videoCount.textContent =
-      filtered.length === total
-        ? `${total} ${total === 1 ? "video" : "videos"}`
-        : `${filtered.length} of ${total}`;
+    if (state.isLoading && total === 0) {
+      dom.videoCount.textContent = "Loading...";
+    } else {
+      dom.videoCount.textContent =
+        filtered.length === total
+          ? `${total} ${total === 1 ? "video" : "videos"}`
+          : `${filtered.length} of ${total}`;
+    }
 
     dom.videoGrid.innerHTML = "";
 
     if (filtered.length === 0) {
       dom.emptyState.classList.remove("hidden");
-      if (total === 0) {
-        dom.emptyTitle.textContent = "Your cinema hall is empty";
+      if (state.isLoading && total === 0) {
+        dom.emptyTitle.textContent = "Loading videos...";
+        dom.emptyMessage.textContent = "Fetching your library from Google Sheet.";
+        dom.retryBtn.classList.add("hidden");
+      } else if (state.loadError && total === 0) {
+        dom.emptyTitle.textContent = "Could not load Google Sheet";
+        dom.emptyMessage.textContent = state.loadError;
+        dom.retryBtn.classList.remove("hidden");
+      } else if (total === 0) {
+        dom.emptyTitle.textContent = "No videos in Google Sheet";
         dom.emptyMessage.textContent =
-          "Add your first Google Drive or MEGA video link to start building your personal library.";
-        dom.emptyAddBtn.classList.remove("hidden");
+          "Add Google Drive or MEGA links to your Google Sheet, then click Refresh.";
+        dom.retryBtn.classList.remove("hidden");
       } else {
         dom.emptyTitle.textContent = "No matching videos";
         dom.emptyMessage.textContent = "Try clearing your search or switching category/source filters.";
-        dom.emptyAddBtn.classList.add("hidden");
+        dom.retryBtn.classList.add("hidden");
       }
       return;
     }
@@ -581,203 +678,6 @@
   function renderAll() {
     renderCategoryBar();
     renderGrid();
-  }
-
-  // ---------- Form Modal ----------
-
-  function populateCategorySelect(selectedCategory = "Movies") {
-    dom.videoCategory.innerHTML = "";
-    const cats = dedupeCategories([...state.categories, selectedCategory]);
-    state.categories = cats;
-
-    for (const cat of cats) {
-      const opt = document.createElement("option");
-      opt.value = cat;
-      opt.textContent = cat;
-      dom.videoCategory.appendChild(opt);
-    }
-
-    const customOpt = document.createElement("option");
-    customOpt.value = CUSTOM_CATEGORY_VALUE;
-    customOpt.textContent = "+ Create custom category...";
-    dom.videoCategory.appendChild(customOpt);
-
-    if (cats.includes(selectedCategory)) {
-      dom.videoCategory.value = selectedCategory;
-    } else if (cats.length > 0) {
-      dom.videoCategory.value = cats[0];
-    }
-
-    toggleCustomCategoryField();
-  }
-
-  function toggleCustomCategoryField() {
-    const isCustom = dom.videoCategory.value === CUSTOM_CATEGORY_VALUE;
-    dom.customCategoryGroup.classList.toggle("hidden", !isCustom);
-    if (!isCustom) {
-      clearFieldError(dom.customCategoryInput, dom.categoryError);
-    }
-  }
-
-  function setFieldError(inputEl, errorEl, message) {
-    inputEl.classList.add("input-invalid");
-    errorEl.textContent = message;
-    errorEl.classList.remove("hidden");
-  }
-
-  function clearFieldError(inputEl, errorEl) {
-    inputEl.classList.remove("input-invalid");
-    errorEl.textContent = "";
-    errorEl.classList.add("hidden");
-  }
-
-  function clearAllFormErrors() {
-    clearFieldError(dom.videoTitle, dom.titleError);
-    clearFieldError(dom.videoLink, dom.linkError);
-    clearFieldError(dom.customCategoryInput, dom.categoryError);
-    clearFieldError(dom.videoThumbnail, dom.thumbnailError);
-  }
-
-  function updateLinkDetectionIndicator() {
-    const val = dom.videoLink.value.trim();
-    if (!val) {
-      dom.detectedSourceBadge.className = "source-detect hidden";
-      dom.detectedSourceBadge.textContent = "";
-      return;
-    }
-    const parsed = parseVideoLink(val);
-    if (parsed.valid) {
-      dom.detectedSourceBadge.className = `source-detect ${parsed.source === "MEGA" ? "mega" : "drive"}`;
-      dom.detectedSourceBadge.textContent = `Detected: ${parsed.source}`;
-      clearFieldError(dom.videoLink, dom.linkError);
-    } else {
-      dom.detectedSourceBadge.className = "source-detect hidden";
-      dom.detectedSourceBadge.textContent = "";
-    }
-  }
-
-  function openAddModal() {
-    clearAllFormErrors();
-    dom.videoForm.reset();
-    dom.videoId.value = "";
-    dom.formModalTitle.textContent = "Add Video";
-    dom.saveVideoBtn.textContent = "Save Video";
-    const defaultCat = state.activeCategory !== "All" ? state.activeCategory : "Movies";
-    populateCategorySelect(defaultCat);
-    updateLinkDetectionIndicator();
-    openModal(dom.formModal);
-    dom.videoTitle.focus();
-  }
-
-  function openEditModal(id) {
-    const video = state.videos.find((v) => v.id === id);
-    if (!video) return;
-
-    closePlayerModal();
-    clearAllFormErrors();
-
-    dom.videoId.value = video.id;
-    dom.videoTitle.value = video.title;
-    dom.videoLink.value = video.originalUrl || video.embedUrl;
-    dom.videoThumbnail.value = video.thumbnailUrl || "";
-    dom.videoNotes.value = video.notes || "";
-    dom.customCategoryInput.value = "";
-
-    populateCategorySelect(video.category || "Uncategorized");
-    updateLinkDetectionIndicator();
-
-    dom.formModalTitle.textContent = "Edit Video";
-    dom.saveVideoBtn.textContent = "Update Video";
-    openModal(dom.formModal);
-    dom.videoTitle.focus();
-  }
-
-  function handleFormSubmit(event) {
-    event.preventDefault();
-    clearAllFormErrors();
-
-    let hasError = false;
-
-    const title = dom.videoTitle.value.trim();
-    if (!title) {
-      setFieldError(dom.videoTitle, dom.titleError, "Please enter a video title.");
-      hasError = true;
-    }
-
-    const linkResult = parseVideoLink(dom.videoLink.value);
-    if (!linkResult.valid) {
-      setFieldError(dom.videoLink, dom.linkError, linkResult.error);
-      hasError = true;
-    }
-
-    let category = dom.videoCategory.value;
-    if (category === CUSTOM_CATEGORY_VALUE) {
-      const customName = dom.customCategoryInput.value.trim();
-      if (!customName) {
-        setFieldError(dom.customCategoryInput, dom.categoryError, "Please enter a name for the new category.");
-        hasError = true;
-      } else {
-        const existing = state.categories.find((c) => c.toLowerCase() === customName.toLowerCase());
-        category = existing || customName;
-        if (!existing) {
-          state.categories = dedupeCategories([...state.categories, category]);
-        }
-      }
-    }
-
-    const thumbResult = parseThumbnailUrl(dom.videoThumbnail.value);
-    if (!thumbResult.valid) {
-      setFieldError(dom.videoThumbnail, dom.thumbnailError, thumbResult.error);
-      hasError = true;
-    }
-
-    if (hasError) return;
-
-    const notes = dom.videoNotes.value.trim();
-    const editingId = dom.videoId.value;
-    const now = new Date().toISOString();
-
-    if (editingId) {
-      const index = state.videos.findIndex((v) => v.id === editingId);
-      if (index !== -1) {
-        const prev = state.videos[index];
-        if (prev.isManual && prev.manualKey && !state.dismissedManualUrls.includes(prev.manualKey)) {
-          state.dismissedManualUrls.push(prev.manualKey);
-        }
-        state.videos[index] = {
-          ...prev,
-          id: prev.isManual ? generateId() : prev.id,
-          isManual: false,
-          title,
-          source: linkResult.source,
-          originalUrl: linkResult.normalizedUrl,
-          embedUrl: linkResult.embedUrl,
-          category: category || "Uncategorized",
-          thumbnailUrl: thumbResult.url,
-          notes,
-          updatedAt: now,
-        };
-      }
-      showToast("Video updated");
-    } else {
-      state.videos.unshift({
-        id: generateId(),
-        title,
-        source: linkResult.source,
-        originalUrl: linkResult.normalizedUrl,
-        embedUrl: linkResult.embedUrl,
-        category: category || "Uncategorized",
-        thumbnailUrl: thumbResult.url,
-        notes,
-        createdAt: now,
-        updatedAt: now,
-      });
-      showToast("Video added to library");
-    }
-
-    saveState();
-    closeModal(dom.formModal);
-    renderAll();
   }
 
   // ---------- Player Modal ----------
@@ -803,7 +703,6 @@
     const video = state.videos.find((v) => v.id === id);
     if (!video) return;
 
-    state.activePlayerId = id;
     dom.playerTitle.textContent = video.title;
 
     const badgeClass = video.source === "MEGA" ? "badge-mega" : "badge-drive";
@@ -820,157 +719,14 @@
     dom.playerStage.innerHTML = "";
     dom.playerStage.appendChild(buildEmbedIframe(video));
 
-    openModal(dom.playerModal);
-  }
-
-  function closePlayerModal() {
-    state.activePlayerId = null;
-    dom.playerStage.innerHTML = "";
-    closeModal(dom.playerModal);
-  }
-
-  // ---------- Delete Modal ----------
-
-  function openDeleteModal(id) {
-    const video = state.videos.find((v) => v.id === id);
-    if (!video) return;
-
-    state.pendingDeleteId = id;
-    dom.deleteVideoTitle.textContent = video.title;
-    openModal(dom.deleteModal);
-  }
-
-  function confirmDelete() {
-    if (!state.pendingDeleteId) return;
-    const deletedId = state.pendingDeleteId;
-    const target = state.videos.find((v) => v.id === deletedId);
-
-    if (target && target.isManual && target.manualKey && !state.dismissedManualUrls.includes(target.manualKey)) {
-      state.dismissedManualUrls.push(target.manualKey);
-    }
-
-    state.videos = state.videos.filter((v) => v.id !== deletedId);
-    state.pendingDeleteId = null;
-
-    if (state.activePlayerId === deletedId) {
-      closePlayerModal();
-    }
-
-    if (
-      state.activeCategory !== "All" &&
-      !state.videos.some((v) => v.category === state.activeCategory)
-    ) {
-      state.activeCategory = "All";
-    }
-
-    saveState();
-    closeModal(dom.deleteModal);
-    renderAll();
-    showToast("Video removed");
-  }
-
-  // ---------- Modal Helpers ----------
-
-  function openModal(modalEl) {
-    modalEl.classList.remove("hidden");
+    dom.playerModal.classList.remove("hidden");
     document.body.style.overflow = "hidden";
   }
 
-  function closeModal(modalEl) {
-    modalEl.classList.add("hidden");
-    const anyOpen = [dom.formModal, dom.playerModal, dom.deleteModal].some(
-      (m) => !m.classList.contains("hidden")
-    );
-    if (!anyOpen) {
-      document.body.style.overflow = "";
-    }
-  }
-
-  // ---------- Export / Import ----------
-
-  function handleExport() {
-    const payload = {
-      app: "କବିତା ସିନେମା ହଲ",
-      version: 1,
-      exportedAt: new Date().toISOString(),
-      categories: state.categories,
-      videos: state.videos,
-    };
-
-    const blob = new Blob([JSON.stringify(payload, null, 2)], { type: "application/json" });
-    const url = URL.createObjectURL(blob);
-    const a = document.createElement("a");
-    a.href = url;
-    a.download = `kabita-cinema-library-${new Date().toISOString().slice(0, 10)}.json`;
-    document.body.appendChild(a);
-    a.click();
-    a.remove();
-    URL.revokeObjectURL(url);
-    showToast("Library exported");
-  }
-
-  function handleImport(event) {
-    const file = event.target.files && event.target.files[0];
-    event.target.value = "";
-    if (!file) return;
-
-    const reader = new FileReader();
-    reader.onload = () => {
-      try {
-        const data = JSON.parse(String(reader.result || ""));
-        const importedList = Array.isArray(data) ? data : data.videos;
-        if (!Array.isArray(importedList)) {
-          showToast("Invalid backup file format");
-          return;
-        }
-
-        let addedCount = 0;
-        const existingKeys = new Set(state.videos.map((v) => v.embedUrl));
-
-        for (const item of importedList) {
-          if (!item || typeof item.title !== "string") continue;
-          const rawLink = item.originalUrl || item.embedUrl;
-          const parsedLink = parseVideoLink(rawLink);
-          if (!parsedLink.valid) continue;
-          if (existingKeys.has(parsedLink.embedUrl)) continue;
-
-          const parsedThumb = parseThumbnailUrl(item.thumbnailUrl || "");
-          const category = String(item.category || "Uncategorized").trim() || "Uncategorized";
-
-          state.videos.push({
-            id: generateId(),
-            title: item.title.trim().slice(0, 140),
-            source: parsedLink.source,
-            originalUrl: parsedLink.normalizedUrl,
-            embedUrl: parsedLink.embedUrl,
-            category,
-            thumbnailUrl: parsedThumb.valid ? parsedThumb.url : "",
-            notes: typeof item.notes === "string" ? item.notes.trim().slice(0, 400) : "",
-            createdAt: item.createdAt || new Date().toISOString(),
-            updatedAt: new Date().toISOString(),
-          });
-
-          existingKeys.add(parsedLink.embedUrl);
-          state.categories = dedupeCategories([...state.categories, category]);
-          addedCount += 1;
-        }
-
-        if (Array.isArray(data.categories)) {
-          state.categories = dedupeCategories([...state.categories, ...data.categories]);
-        }
-
-        saveState();
-        renderAll();
-        showToast(
-          addedCount > 0
-            ? `Imported ${addedCount} ${addedCount === 1 ? "video" : "videos"}`
-            : "No new valid videos found to import"
-        );
-      } catch {
-        showToast("Could not read JSON file");
-      }
-    };
-    reader.readAsText(file);
+  function closePlayerModal() {
+    dom.playerStage.innerHTML = "";
+    dom.playerModal.classList.add("hidden");
+    document.body.style.overflow = "";
   }
 
   // ---------- Toast ----------
@@ -984,11 +740,11 @@
     }, 2800);
   }
 
-  // ---------- Event Wiring ----------
+  // ---------- Events ----------
 
   function bindEvents() {
-    dom.addVideoBtn.addEventListener("click", openAddModal);
-    dom.emptyAddBtn.addEventListener("click", openAddModal);
+    dom.refreshBtn.addEventListener("click", () => fetchSheetLibrary({ showUpdatedToast: true }));
+    dom.retryBtn.addEventListener("click", () => fetchSheetLibrary({ showUpdatedToast: true }));
 
     dom.searchInput.addEventListener("input", (e) => {
       state.searchQuery = e.target.value;
@@ -1004,61 +760,16 @@
       });
     });
 
-    dom.videoCategory.addEventListener("change", toggleCustomCategoryField);
-    dom.videoLink.addEventListener("input", updateLinkDetectionIndicator);
-    dom.videoTitle.addEventListener("input", () => clearFieldError(dom.videoTitle, dom.titleError));
-    dom.customCategoryInput.addEventListener("input", () =>
-      clearFieldError(dom.customCategoryInput, dom.categoryError)
-    );
-    dom.videoThumbnail.addEventListener("input", () =>
-      clearFieldError(dom.videoThumbnail, dom.thumbnailError)
-    );
-
-    dom.videoForm.addEventListener("submit", handleFormSubmit);
-    dom.confirmDeleteBtn.addEventListener("click", confirmDelete);
-
-    dom.playerEditBtn.addEventListener("click", () => {
-      if (state.activePlayerId) openEditModal(state.activePlayerId);
+    document.querySelectorAll('[data-close-modal="playerModal"]').forEach((btn) => {
+      btn.addEventListener("click", closePlayerModal);
     });
 
-    dom.playerDeleteBtn.addEventListener("click", () => {
-      if (state.activePlayerId) openDeleteModal(state.activePlayerId);
-    });
-
-    dom.exportBtn.addEventListener("click", handleExport);
-    dom.importInput.addEventListener("change", handleImport);
-
-    // Close modal buttons & backdrop click
-    document.querySelectorAll("[data-close-modal]").forEach((btn) => {
-      btn.addEventListener("click", () => {
-        const modalId = btn.getAttribute("data-close-modal");
-        if (modalId === "playerModal") {
-          closePlayerModal();
-        } else {
-          const modalEl = document.getElementById(modalId);
-          if (modalEl) closeModal(modalEl);
-        }
-      });
-    });
-
-    [dom.formModal, dom.playerModal, dom.deleteModal].forEach((backdrop) => {
-      backdrop.addEventListener("click", (e) => {
-        if (e.target !== backdrop) return;
-        if (backdrop === dom.playerModal) {
-          closePlayerModal();
-        } else {
-          closeModal(backdrop);
-        }
-      });
+    dom.playerModal.addEventListener("click", (e) => {
+      if (e.target === dom.playerModal) closePlayerModal();
     });
 
     document.addEventListener("keydown", (e) => {
-      if (e.key !== "Escape") return;
-      if (!dom.deleteModal.classList.contains("hidden")) {
-        closeModal(dom.deleteModal);
-      } else if (!dom.formModal.classList.contains("hidden")) {
-        closeModal(dom.formModal);
-      } else if (!dom.playerModal.classList.contains("hidden")) {
+      if (e.key === "Escape" && !dom.playerModal.classList.contains("hidden")) {
         closePlayerModal();
       }
     });
@@ -1066,7 +777,6 @@
 
   // ---------- Init ----------
 
-  loadState();
   bindEvents();
-  renderAll();
+  fetchSheetLibrary({ showUpdatedToast: false });
 })();
